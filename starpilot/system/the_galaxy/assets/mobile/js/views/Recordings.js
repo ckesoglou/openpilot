@@ -4,7 +4,15 @@ import { GalaxySheet } from "../components/GalaxySheet.js"
 import { GalaxyTabs } from "../components/GalaxyTabs.js"
 import { GxNotice } from "../components/GxNotice.js"
 import { isFirestarOrigin } from "../components/PwaInstallSection.js"
-import { normalizeRoute, routeMatchesSearch, sortRoutes } from "../../../components/recordings/dashcam_routes_helpers.js"
+import {
+  buildBookmarkClipView,
+  formatClipTime,
+  normalizeRoute,
+  parseStoredSegmentNumber,
+  routeMatchesSearch,
+  segmentIndexAtOrAfter,
+  sortRoutes,
+} from "../../../components/recordings/dashcam_routes_helpers.js"
 
 function fmtDuration(seconds) {
   seconds = Number(seconds) || 0
@@ -39,6 +47,10 @@ function formatScreenDate(dateString) {
   return `${month} ${day}${getOrdinalSuffix(day)}, ${year} - ${hour}:${minuteStr}${ampm}`
 }
 
+function plural(count, word) {
+  return `${count} ${word}${count === 1 ? "" : "s"}`
+}
+
 function localDeviceUrl(ip, route = "/") {
   const raw = String(ip || "").trim()
   if (!raw || raw === "unknown") return ""
@@ -58,7 +70,7 @@ export const Recordings = {
       progress: 0,
       searchQuery: "",
       sortOrder: "newest",
-      showPreservedOnly: false,
+      routeFilter: "all",
       playerRoute: null,
       playerLoading: false,
       playerError: "",
@@ -84,16 +96,33 @@ export const Recordings = {
         count: this.routes.length,
         formattedDuration: fmtDuration(this.routes.reduce((n, r) => n + r.approxDurationSeconds, 0)),
         preservedCount: this.routes.filter((r) => r.is_preserved).length,
+        bookmarkCount: this.routes.reduce((n, r) => n + r.bookmarks.length, 0),
       }
     },
     visibleRoutes() {
-      const list = this.routes.filter((r) => (!this.showPreservedOnly || r.is_preserved) && routeMatchesSearch(r, this.searchQuery))
+      const preservedOnly = this.routeFilter === "preserved"
+      const list = this.routes.filter((r) => (!preservedOnly || r.is_preserved) && routeMatchesSearch(r, this.searchQuery))
       return sortRoutes(list, this.sortOrder)
+    },
+    bookmarkClips() {
+      return buildBookmarkClipView(this.routes, { searchQuery: this.searchQuery, sortOrder: this.sortOrder }).visible
+    },
+    bookmarkedSegments() {
+      return new Set((this.playerRoute?.bookmarks || []).map((b) => b.segment))
     },
   },
   methods: {
     fmtDuration,
     formatBytes,
+    formatClipTime,
+    plural,
+    clipLength(clip) {
+      return fmtDuration((clip.clipEnd - clip.clipStart + 1) * 60)
+    },
+    segmentLabel(url, i) {
+      const label = `Segment ${i + 1} of ${this.segments.length}`
+      return this.bookmarkedSegments.has(parseStoredSegmentNumber(url)) ? `${label} · Bookmark` : label
+    },
     setSub(key) {
       this.sub = key === "screen" ? "screen" : "routes"
       if (this.sub === "screen" && !this.recordings.length && !this.screenLoading) this.loadScreenRecordings()
@@ -167,8 +196,8 @@ export const Recordings = {
         showSnackbar("Delete failed.", "error")
       }
     },
-    setPreservedFilter(key) {
-      this.showPreservedOnly = key === "preserved"
+    setRouteFilter(key) {
+      this.routeFilter = ["preserved", "bookmarks"].includes(key) ? key : "all"
     },
     async togglePreserved(route) {
       try {
@@ -176,6 +205,15 @@ export const Recordings = {
         route.is_preserved = !route.is_preserved
       } catch (e) {
         showSnackbar("Failed to update preserved state.", "error")
+      }
+    },
+    async removeBookmark(clip) {
+      try {
+        await api.removeRouteBookmark(clip.route.name, clip.segment)
+        clip.route.bookmarks = clip.route.bookmarks.filter((b) => b.segment !== clip.segment)
+        showSnackbar("Bookmark removed. Its footage can now be cleaned up when storage runs low.")
+      } catch (e) {
+        showSnackbar(e?.message || "Failed to remove bookmark.", "error")
       }
     },
     async renameRoute(route) {
@@ -192,16 +230,21 @@ export const Recordings = {
     },
     async deleteAllRoutes(includePreserved) {
       const label = includePreserved ? "Delete all routes, including preserved?" : "Delete all non-preserved routes?"
-      if (!(await GalaxyConfirm({ title: label, message: "This action cannot be undone.", confirmLabel: includePreserved ? "Delete Everything" : "Delete Non-Preserved", danger: true }))) return
+      const message = includePreserved ? "This action cannot be undone." : "Preserved and bookmarked routes will be kept. This action cannot be undone."
+      if (!(await GalaxyConfirm({ title: label, message, confirmLabel: includePreserved ? "Delete Everything" : "Delete Non-Preserved", danger: true }))) return
       try {
         const payload = await api.deleteAllRoutes(includePreserved)
-        this.routes = []
+        // The server keeps a whole route when any segment is preserved or bookmarked.
+        this.routes = includePreserved ? [] : this.routes.filter((r) => r.is_preserved || r.bookmarks.length)
         showSnackbar(payload?.message || "Routes deleted!")
       } catch (e) {
         showSnackbar(e?.message || "Failed to delete routes.", "error")
       }
     },
-    async openPlayer(route) {
+    openClip(clip) {
+      this.openPlayer(clip.route, clip.clipStart)
+    },
+    async openPlayer(route, startSegment = null) {
       this.playerRoute = route
       this.playerLoading = true
       this.playerError = ""
@@ -213,7 +256,8 @@ export const Recordings = {
         if (!segments.length) throw new Error("No video segments for this route.")
         if (!cameras.length) throw new Error("No camera video for this route.")
         this.segments = segments
-        this.current = 0
+        // Bookmarked clips open at the first stored segment of their window.
+        this.current = startSegment == null ? 0 : segmentIndexAtOrAfter(segments, startSegment)
         this.cameras = cameras
         this.selectedCamera = cameras.includes("forward") ? "forward" : cameras[0]
         this.$nextTick(() => this.playSegment())
@@ -356,7 +400,7 @@ export const Recordings = {
         <div class="gx-section__header">
           <i class="bi bi-camera-reels"></i>
           <span class="gx-section__title">Dashcam Routes</span>
-          <span class="gx-section__count">{{ stats.count }} drives · {{ stats.formattedDuration }}</span>
+          <span class="gx-section__count">{{ stats.count }} drives · {{ stats.formattedDuration }}<template v-if="stats.bookmarkCount"> · {{ plural(stats.bookmarkCount, "bookmark") }}</template></span>
         </div>
         <div style="padding: var(--sp-3); display:flex; gap:8px; flex-wrap:wrap;">
           <input class="gx-field" style="flex:1; min-width:160px;" type="search" placeholder="Search routes, dates, or IDs..." v-model="searchQuery" />
@@ -368,18 +412,32 @@ export const Recordings = {
           </GalaxySelect>
         </div>
         <div style="padding: 0 var(--sp-3) var(--sp-3);">
-          <GalaxyTabs :items="{ all: 'All', preserved: 'Preserved' }" :active="showPreservedOnly ? 'preserved' : 'all'" @select="setPreservedFilter" />
+          <GalaxyTabs :items="{ all: 'All', preserved: 'Preserved', bookmarks: 'Bookmarks' }" :active="routeFilter" @select="setRouteFilter" />
         </div>
       </section>
 
       <div v-if="loading" class="gx-loading">Finding local routes... ({{ Math.round(progress) }}%)</div>
       <div v-if="error" class="gx-empty" style="color: var(--error);">{{ error }}</div>
-      <section class="gx-card">
+      <section v-if="routeFilter === 'bookmarks'" class="gx-card">
+        <div v-if="!bookmarkClips.length && !loading" class="gx-empty">{{ searchQuery.trim() ? "No bookmarked clips match this search." : "No bookmarked clips yet. Press your bookmark button while driving to keep the moment." }}</div>
+        <article v-for="c in bookmarkClips" :key="c.name" class="gx-row gx-recordings-row gx-screen-recordings-row gx-bookmark-clip-row" style="cursor:pointer;" @click="openClip(c)">
+          <img class="gx-recording-row-thumb" :src="c.png" alt="" loading="lazy" style="width:84px; height:auto; border-radius:var(--radius-sm); object-fit:cover; flex:none;" @error="$event.target.style.visibility = 'hidden'">
+          <div class="gx-row__info">
+            <span class="gx-row__label"><i class="bi bi-bookmark-fill gx-bookmark-icon"></i> {{ formatClipTime(c) }}</span>
+            <span class="gx-row__desc"><template v-if="c.route.isCustomName">{{ c.route.displayName }} · </template>{{ c.route.displayDate }} · Segment {{ c.segment }} · {{ clipLength(c) }}</span>
+          </div>
+          <div class="gx-row__actions">
+            <button type="button" class="gx-btn gx-btn--tonal gx-btn--icon" title="Play clip" @click.stop="openClip(c)"><i class="bi bi-play-fill"></i></button>
+            <button type="button" class="gx-btn gx-btn--tonal gx-btn--icon" title="Remove bookmark" aria-label="Remove bookmark" @click.stop="removeBookmark(c)"><i class="bi bi-bookmark-x"></i></button>
+          </div>
+        </article>
+      </section>
+      <section v-else class="gx-card">
         <div v-if="!visibleRoutes.length && !loading" class="gx-empty">No routes found.</div>
         <article v-for="r in visibleRoutes" :key="r.name" class="gx-row gx-recordings-row" :class="{ 'gx-recordings-row--preserved': r.is_preserved }" style="cursor:pointer;" @click="openPlayer(r)">
           <div class="gx-row__info">
             <span class="gx-row__label">{{ r.displayName }}</span>
-            <span class="gx-row__desc"><template v-if="r.isCustomName">{{ r.displayDate }} · </template>{{ fmtDuration(r.approxDurationSeconds) }} · {{ r.segmentCount }} segments</span>
+            <span class="gx-row__desc"><template v-if="r.isCustomName">{{ r.displayDate }} · </template>{{ fmtDuration(r.approxDurationSeconds) }} · {{ r.segmentCount }} segments<template v-if="r.bookmarks.length"> · <i class="bi bi-bookmark-fill gx-bookmark-icon"></i> {{ plural(r.bookmarks.length, "bookmark") }}</template></span>
             <span v-if="r.is_preserved" class="gx-chip gx-chip--dev gx-recordings-preserved-chip">Preserved</span>
           </div>
           <div class="gx-row__actions">
@@ -468,7 +526,7 @@ export const Recordings = {
               <div class="gx-video-segment-controls">
                 <button type="button" class="gx-btn gx-btn--tonal gx-btn--icon" aria-label="Previous segment" :disabled="current<=0" @click="current--; playSegment()"><i class="bi bi-chevron-left"></i></button>
                 <GalaxySelect class="gx-field gx-video-segment-select" aria-label="Video segment" :value="String(current)" :disabled="!segments.length" @change="selectSegment(Number($event.target.value))">
-                  <option v-for="(s, i) in segments" :key="i" :value="String(i)">Segment {{ i + 1 }} of {{ segments.length }}</option>
+                  <option v-for="(s, i) in segments" :key="i" :value="String(i)">{{ segmentLabel(s, i) }}</option>
                 </GalaxySelect>
                 <button type="button" class="gx-btn gx-btn--tonal gx-btn--icon" aria-label="Next segment" :disabled="current>=segments.length-1" @click="current++; playSegment()"><i class="bi bi-chevron-right"></i></button>
               </div>

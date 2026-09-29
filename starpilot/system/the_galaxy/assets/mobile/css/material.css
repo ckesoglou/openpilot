@@ -2126,6 +2126,10 @@ button.gx-chip:hover {
   align-self: center;
 }
 
+.gx-bookmark-icon {
+  color: #e0a526;
+}
+
 .gx-video-player-header {
   border-radius: var(--radius-md);
 }

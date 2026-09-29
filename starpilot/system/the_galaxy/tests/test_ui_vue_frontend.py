@@ -619,6 +619,13 @@ def test_ui_mobile_polish_regressions():
   assert 'localDeviceUrl(status?.lanIp, "/galaxy")' in galaxy
   assert "gx-btn gx-btn--tonal" in recordings and "Open Recordings Locally" in recordings
   assert "screenDisplayName(rec) {\n      if (!rec) return" in recordings
+  # Bookmarked clips live in the mobile UI too, which is the only one most users see.
+  assert "bookmarks: 'Bookmarks'" in recordings and "buildBookmarkClipView(this.routes" in recordings
+  assert "this.openPlayer(clip.route, clip.clipStart)" in recordings
+  assert "segmentIndexAtOrAfter(segments, startSegment)" in recordings
+  assert "api.removeRouteBookmark(clip.route.name, clip.segment)" in recordings
+  assert "removeRouteBookmark(name, segment)" in _read("js/api.js")
+  assert "this.routes.filter((r) => r.is_preserved || r.bookmarks.length)" in recordings
   assert "gx-btn gx-btn--tonal" in galaxy and "Open Galaxy Locally" in galaxy
 
   home = _read("js/views/Home.js")
