@@ -708,6 +708,25 @@ def _prune_video_cache(keep_path=None):
       pass
 
 
+def segment_audio_source(video_path):
+  """The qcamera.ts beside a full camera stream, which is the only file loggerd muxes mic audio into."""
+  video_path = Path(video_path)
+  if video_path.name == "qcamera.ts":
+    return None  # Already carries its own audio
+  audio_path = video_path.parent / "qcamera.ts"
+  try:
+    return audio_path if audio_path.stat().st_size > 0 else None
+  except OSError:
+    return None
+
+
+def _audio_mux_args(audio_input_index):
+  # The trailing "?" keeps segments recorded without RecordAudio playable as video only.
+  # MPEG-TS carries ADTS AAC, which mp4 rejects; ffmpeg only converts it automatically
+  # for a plain input, not through the concat demuxer.
+  return ["-map", "0:v:0", "-map", f"{audio_input_index}:a:0?", "-bsf:a", "aac_adtstoasc"]
+
+
 def ffmpeg_concat_segments_to_mp4(input_files, cache_key=None):
   # -tag:v hvc1: ffmpeg tags a copied HEVC stream "hev1" by default, which Safari/iOS
   # refuses to play inline; "hvc1" is the tag WebKit actually accepts.
@@ -767,12 +786,25 @@ def ffmpeg_stream_concatenated_mp4(input_files, chunk_size=256 * 1024):
     for segment in input_files:
       list_file.write(f"file '{Path(segment)}'\n")
 
+  # Audio is only added when every segment has it, so a gap can't pull the rest out of sync.
+  audio_sources = [segment_audio_source(segment) for segment in input_files]
+  audio_list_path = None
+  if all(audio_sources):
+    with tempfile.NamedTemporaryFile("w", suffix=".txt", prefix="route-download-audio-", dir=VIDEO_CACHE_PATH, delete=False) as audio_list_file:
+      audio_list_path = Path(audio_list_file.name)
+      for audio_source in audio_sources:
+        audio_list_file.write(f"file '{audio_source}'\n")
+
+  audio_args = []
+  if audio_list_path is not None:
+    audio_args = ["-f", "concat", "-safe", "0", "-i", str(audio_list_path), *_audio_mux_args(1)]
+
   process = None
   reader_thread = None
   try:
     process = subprocess.Popen(
       [FFMPEG_BIN, "-hide_banner", "-loglevel", "error", "-f", "concat", "-safe", "0",
-       "-i", str(list_path), "-c", "copy", "-tag:v", "hvc1",
+       "-i", str(list_path), *audio_args, "-c", "copy", "-tag:v", "hvc1",
        "-movflags", "frag_keyframe+empty_moov+default_base_moof",
        "-f", "mp4", "pipe:1"],
       stdout=subprocess.PIPE,
@@ -824,10 +856,13 @@ def ffmpeg_stream_concatenated_mp4(input_files, chunk_size=256 * 1024):
           process.wait()
     if reader_thread is not None:
       reader_thread.join(timeout=1)
-    try:
-      list_path.unlink()
-    except OSError:
-      pass
+    for path in (list_path, audio_list_path):
+      if path is None:
+        continue
+      try:
+        path.unlink()
+      except OSError:
+        pass
 
 def ffmpeg_mp4_wrap_to_path(filename):
   """Remux one raw .hevc segment to mp4 and return the cache path.
@@ -847,13 +882,18 @@ def ffmpeg_mp4_wrap_to_path(filename):
     raise ValueError(f"File is still being recorded: {input_path}")
 
   VIDEO_CACHE_PATH.mkdir(exist_ok=True)
+  audio_path = segment_audio_source(input_path)
 
   # "hvc1" prefix busts caches remuxed before the hvc1 tag fix, so iPhones don't keep
-  # getting served an old hev1-tagged file that predates it.
-  file_hash = hashlib.md5(f"hvc1|{input_path}".encode()).hexdigest()
+  # getting served an old hev1-tagged file that predates it. "audio" does the same for
+  # remuxes made before mic audio was copied in from qcamera.ts, and "copy" for qcamera
+  # previews that were libx264 re-encodes before they could be stream-copied.
+  variant = "audio|" if audio_path else "" if input_path.suffix == ".hevc" else "copy|"
+  file_hash = hashlib.md5(f"hvc1|{variant}{input_path}".encode()).hexdigest()
   cache_path = VIDEO_CACHE_PATH / f"{file_hash}.mp4"
 
-  if cache_path.exists() and cache_path.stat().st_mtime > input_path.stat().st_mtime:
+  source_paths = [input_path, audio_path] if audio_path else [input_path]
+  if cache_path.exists() and all(cache_path.stat().st_mtime > path.stat().st_mtime for path in source_paths):
     return cache_path
 
   _prune_video_cache(keep_path=cache_path)
@@ -862,29 +902,38 @@ def ffmpeg_mp4_wrap_to_path(filename):
   def remaining_time():
     return max(0.1, deadline - time.monotonic())
 
-  try:
-    subprocess.run(
-      [FFMPEG_BIN, "-hide_banner", "-loglevel", "error", "-i", str(input_path),
-       "-c", "copy", "-tag:v", "hvc1", "-movflags", "faststart", "-y", str(cache_path)],
-      check=True,
-      timeout=remaining_time(),
-    )
-  except subprocess.TimeoutExpired:
-    cache_path.unlink(missing_ok=True)
-    raise ValueError(f"Timed out processing video file: {input_path}")
-  except subprocess.CalledProcessError:
-    try:
-      subprocess.run(
-        [FFMPEG_BIN, "-hide_banner", "-loglevel", "error", "-i", str(input_path),
-         "-c:v", "libx264", "-movflags", "faststart", "-y", str(cache_path)],
-        check=True,
-        timeout=remaining_time(),
-      )
-    except (subprocess.CalledProcessError, subprocess.TimeoutExpired):
-      cache_path.unlink(missing_ok=True)
-      raise ValueError(f"Cannot process video file: {input_path}")
+  base = [FFMPEG_BIN, "-hide_banner", "-loglevel", "error", "-i", str(input_path)]
+  output = ["-movflags", "faststart", "-y", str(cache_path)]
+  # Only HEVC takes the hvc1 tag. qcamera.ts is H.264, which ffmpeg refuses to tag hvc1,
+  # so tagging it would push every preview onto the libx264 re-encode below.
+  copy = ["-c", "copy", "-tag:v", "hvc1"] if input_path.suffix == ".hevc" else ["-c", "copy"]
+  attempts = []
+  if audio_path:
+    with_audio = [*base, "-i", str(audio_path), *_audio_mux_args(1)]
+    attempts += [
+      [*with_audio, *copy, *output],
+      [*with_audio, "-c:v", "libx264", "-c:a", "copy", *output],
+    ]
+  # A damaged qcamera.ts must not cost the video, so the silent remux is always the last resort.
+  attempts += [
+    [*base, *copy, *output],
+    [*base, "-c:v", "libx264", *output],
+  ]
 
-  return cache_path
+  for attempt, command in enumerate(attempts):
+    try:
+      subprocess.run(command, check=True, timeout=remaining_time())
+      return cache_path
+    except subprocess.TimeoutExpired:
+      cache_path.unlink(missing_ok=True)
+      if attempt == 0:
+        raise ValueError(f"Timed out processing video file: {input_path}")
+      break
+    except subprocess.CalledProcessError:
+      continue
+
+  cache_path.unlink(missing_ok=True)
+  raise ValueError(f"Cannot process video file: {input_path}")
 
 
 def ffmpeg_mp4_wrap_process_builder(filename):
