@@ -17,6 +17,7 @@
 #define MAZDA_2019_BRAKE          0x43FU  // main bus
 #define MAZDA_2019_GAS            0x202U  // camera bus DBC: ENGINE_DATA
 #define MAZDA_2019_CRUISE         0x44AU  // main bus. DBC: CRUISE_STATE
+#define MAZDA_2019_ACC_STATE      0x44BU  // main bus. DBC: ACC_STATE (adjustable speed limiter)
 #define MAZDA_2019_SPEED          0x217U  // camera bus. DBC: SPEED
 #define MAZDA_2019_STEER_TORQUE   0x24BU  // aux bus. DBC: TI_FEEDBACK
 #define MAZDA_2019_CRZ_BTNS       0x9DU   // rx on main tx on camera. DBC: CRZ_BTNS
@@ -47,6 +48,13 @@ static bool torque_interceptor = false;
 static bool radar_interceptor = false;
 static bool no_mrcc = false;
 static bool mazda_ti_ready = false;
+// Adjustable speed limiter (ASL) main, from ACC_STATE. The limiter is independent of MRCC and
+// reports nothing through CRUISE_STATE, so it counts as cruise main for always-on lateral only.
+// It is optional: without a fresh ACC_STATE (both messages are 10 Hz) it reads as off.
+// Only CRUISE_STATE applies it, so it can never engage controls on its own.
+#define MAZDA_ASL_MAX_STALE_CRUISE_FRAMES 5U
+static bool mazda_asl_main = false;
+static uint8_t mazda_asl_stale_frames = MAZDA_ASL_MAX_STALE_CRUISE_FRAMES + 1U;
 
 static bool mazda_param_supported(uint16_t param) {
   return (param == 0U) || ((param & 0x1U) && ((param & ~0x79U) == 0U)) ||
@@ -105,7 +113,12 @@ static void mazda_interceptor_rx(const CANPacket_t *msg) {
 
       if (msg->addr == MAZDA_2019_CRUISE) {
         const unsigned int state = (msg->data[0] >> 4U) & 7U;
-        mazda_interceptor_cruise(state >= 1U, state >= 2U);
+        if (mazda_asl_stale_frames <= MAZDA_ASL_MAX_STALE_CRUISE_FRAMES) {
+          mazda_asl_stale_frames++;
+        }
+        const bool asl_main = mazda_asl_main && (mazda_asl_stale_frames <= MAZDA_ASL_MAX_STALE_CRUISE_FRAMES);
+        // ASL main makes cruise available (always-on lateral), never engaged.
+        mazda_interceptor_cruise((state >= 1U) || asl_main, state >= 2U);
       }
     }
 
@@ -160,6 +173,14 @@ static void mazda_interceptor_rx(const CANPacket_t *msg) {
         gas_pressed = (msg->data[4] || (msg->data[5] & 0xC0U));
       }
     }
+  }
+}
+
+// ACC_STATE is not an RX check (not every GEN2 car is known to send it), so it arrives here.
+static void mazda_interceptor_optional_rx(const CANPacket_t *msg) {
+  if (gen2 && msg_matches(msg, MAZDA_2019_ACC_STATE, MAZDA_MAIN, 8U)) {
+    mazda_asl_main = GET_BIT(msg, 25U);  // SPEED_LIMITER_MAIN
+    mazda_asl_stale_frames = 0U;
   }
 }
 
@@ -260,6 +281,8 @@ static safety_config mazda_interceptor_init(uint16_t param) {
 };
 
   mazda_ti_ready = false;
+  mazda_asl_main = false;
+  mazda_asl_stale_frames = MAZDA_ASL_MAX_STALE_CRUISE_FRAMES + 1U;
 
   gen1 = GET_FLAG(param, MAZDA_FLAG_GEN1);
   gen2 = GET_FLAG(param, MAZDA_FLAG_GEN2);

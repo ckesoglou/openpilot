@@ -139,11 +139,18 @@ static safety_config mazda_init(uint16_t param) {
   return BUILD_SAFETY_CFG(mazda_rx_checks, MAZDA_TX_MSGS);
 }
 
+static void mazda_optional_rx(const CANPacket_t *msg) {
+  if (mazda_interceptor_enabled) {
+    mazda_interceptor_optional_rx(msg);
+  }
+  mazda_aol_optional_rx(msg);
+}
+
 const safety_hooks mazda_hooks = {
   .init = mazda_init,
   .rx = mazda_rx_hook,
   .tx = mazda_tx_hook,
-  .optional_rx = mazda_aol_optional_rx,
+  .optional_rx = mazda_optional_rx,
   .fwd = mazda_aol_fwd,
 };
 

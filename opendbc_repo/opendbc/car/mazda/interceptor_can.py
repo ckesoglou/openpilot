@@ -198,7 +198,9 @@ def create_radar_command(packer, frame, active, CS, hold, command):
 
 # GEN2 new mazdas
 def create_acc_cmd(packer, values, hold, resume):
-  enabled = bool(values["ACC_ENABLED"])
+  # Don't drive HOLD/RESUME while the adjustable speed limiter is doing the limiting;
+  # the stock module owns the standstill state in that mode.
+  enabled = bool(values["ACC_ENABLED"]) and not values["SPEED_LIMITER_ACTIVE"]
   return packer.make_can_msg("ACC", 2, {**values, "HOLD": hold and enabled, "RESUME": resume and enabled})
 
 

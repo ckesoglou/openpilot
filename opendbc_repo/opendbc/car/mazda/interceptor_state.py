@@ -207,9 +207,17 @@ class CarState(CarStateBase):
     ret.standstill = (cp_cam.vl["SPEED"]["SPEED"] * unit_conversion < 0.1
                       if self.CP.flags & MazdaFlags.GEN2 else ret.vEgoRaw < 0.1)
     if self.CP.flags & MazdaFlags.GEN2:
+      # The adjustable speed limiter (ASL) is independent of MRCC and reports nothing through
+      # CRZ_STATE. Treat ASL main as cruise main so always-on lateral can engage with the
+      # limiter on; panda mirrors this in mazda_interceptor.h. Longitudinal stays out without
+      # nonAdaptive: pcmCruise ties engagement to MRCC's own CRZ_STATE, which the limiter never
+      # sets, and panda only allows longitudinal on MRCC engagement. nonAdaptive would also raise
+      # wrongCruiseMode (USER_DISABLE) every frame, which the AOL state machine treats as a
+      # driver override and would drop lateral.
+      asl_main_on = bool(cp.vl["ACC_STATE"]["SPEED_LIMITER_MAIN"])
       ret.cruiseState.speed = cp.vl["CRUZE_STATE"]["CRZ_SPEED"] * unit_conversion
       ret.cruiseState.enabled = (cp.vl["CRUZE_STATE"]["CRZ_STATE"] >= 2)
-      ret.cruiseState.available = (cp.vl["CRUZE_STATE"]["CRZ_STATE"] != 0)
+      ret.cruiseState.available = (cp.vl["CRUZE_STATE"]["CRZ_STATE"] != 0) or asl_main_on
     else:
       ret.cruiseState.speed = cp_body.vl["CRUZE_STATE"]["CRZ_SPEED"] * unit_conversion
       cruise_state = cp_body.vl["CRUZE_STATE"]["CRZ_STATE"]

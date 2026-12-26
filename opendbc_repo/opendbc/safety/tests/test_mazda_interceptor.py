@@ -229,3 +229,71 @@ def test_ti2_startup_can_grant_held_available_after_missing_gear(gen, dbc, bus, 
   libsafety.aol_set_host_request(1)
   assert libsafety.aol_get_permission_mask() == 1
   assert not libsafety.get_controls_allowed()
+
+
+def _ti2_aol_ready_with_cruise_off():
+  setup_mode(MazdaFlags.GEN2, experience=32)
+  send = CANPackerSafety("mazda_2019").make_can_msg_safety
+  libsafety.set_aol_test_heartbeat(True)
+
+  def receive(name, bus, **fields):
+    assert libsafety.safety_rx_hook(send(name, bus, fields))
+
+  receive("BRAKE_PEDAL_SLOW", 0)
+  receive("ENGINE_DATA", 2)
+  receive("SPEED", 2)
+  receive("TI_FEEDBACK", 1)
+  receive("GEAR", 2, GEAR=1)
+  receive("CRUZE_STATE", 0, CRZ_STATE=0)
+  libsafety.safety_tick()
+  receive("CRUZE_STATE", 0, CRZ_STATE=0)
+  libsafety.aol_set_host_request(3)
+  return send, receive
+
+
+def test_ti2_speed_limiter_main_is_cruise_main_for_lateral_only():
+  send, receive = _ti2_aol_ready_with_cruise_off()
+  steer = send("EPS_LKAS", 1, {"LKAS_REQUEST": 35})
+  accel = send("ACC", 2, {"ACCEL_CMD": 2020})
+  hold = send("ACC", 2, {"ACCEL_CMD": 2000, "HOLD": 1})
+  assert not libsafety.safety_tx_hook(steer)
+
+  # Limiter main alone (MRCC off) arms always-on lateral, never longitudinal.
+  receive("ACC_STATE", 0, SPEED_LIMITER_MAIN=1)
+  receive("CRUZE_STATE", 0, CRZ_STATE=0)
+  assert libsafety.aol_get_permission_mask() == 1
+  assert not libsafety.get_controls_allowed()
+  assert libsafety.safety_tx_hook(steer)
+  assert not libsafety.safety_tx_hook(accel)
+  assert not libsafety.safety_tx_hook(hold)
+
+  # Actively limiting is still lateral only.
+  receive("ACC_STATE", 0, SPEED_LIMITER_MAIN=1, SPEED_LIMITER_ACTIVE=1)
+  receive("CRUZE_STATE", 0, CRZ_STATE=0)
+  assert libsafety.aol_get_permission_mask() == 1
+  assert not libsafety.safety_tx_hook(accel)
+
+  # Limiter main off drops lateral.
+  receive("ACC_STATE", 0, SPEED_LIMITER_MAIN=0)
+  receive("CRUZE_STATE", 0, CRZ_STATE=0)
+  assert libsafety.aol_get_permission_mask() == 0
+  assert not libsafety.safety_tx_hook(steer)
+
+
+def test_ti2_speed_limiter_main_expires_without_fresh_acc_state():
+  send, receive = _ti2_aol_ready_with_cruise_off()
+  receive("ACC_STATE", 0, SPEED_LIMITER_MAIN=1)
+  for _ in range(5):
+    receive("CRUZE_STATE", 0, CRZ_STATE=0)
+    assert libsafety.aol_get_permission_mask() == 1
+  receive("CRUZE_STATE", 0, CRZ_STATE=0)
+  assert libsafety.aol_get_permission_mask() == 0
+  assert not libsafety.safety_tx_hook(send("EPS_LKAS", 1, {"LKAS_REQUEST": 35}))
+
+
+def test_ti2_speed_limiter_bit_ignored_outside_gen2():
+  # Only GEN2 reads ACC_STATE; GEN3 cruise main still comes from its own CRUZE_STATE.
+  setup_mode(MazdaFlags.GEN3, experience=32)
+  send = CANPackerSafety("mazda_2019").make_can_msg_safety
+  assert libsafety.safety_rx_hook(send("ACC_STATE", 0, {"SPEED_LIMITER_MAIN": 1}))
+  assert libsafety.aol_get_permission_mask() == 0
